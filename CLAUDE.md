@@ -465,6 +465,12 @@ Search formulas are written in markdown with specific structure:
 - 各行は `#N ` で始まる（Nは行番号）
 - 最終行は `#N AND #M` 形式の組み合わせ式
 
+**PubMedダウンロードの終了コード**（`download_pubmed_results.py`、`export_with_abstracts.py`）
+- `0` 全件取得（検索結果0件を含む）
+- `1` 検索式の問題または10,000件超
+- `3` 通信失敗または検索履歴の欠落（ファイル出力なし）
+- `4` 件数不一致（取得分を `INCOMPLETE` 付きのRISに保存）
+
 #### 代替フォーマット（直接実行用）
 
 スクリプトを使わず直接APIで検索する場合は、以下のような自由形式でも可：

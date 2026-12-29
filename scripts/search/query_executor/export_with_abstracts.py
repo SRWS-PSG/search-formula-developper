@@ -1,18 +1,20 @@
-import requests
+import sys
+from pathlib import Path
 import time
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 import argparse
 import os
 import re
 from datetime import datetime
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'utils'))
+import pubmed_esearch
+
+
 def get_pubmed_results(query: str, retmax: int = 100000) -> Dict:
     """
     PubMed E-utilities APIを使用して検索クエリの結果件数とPMIDを取得する
     """
-    base_url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
-    search_url = f"{base_url}/esearch.fcgi"
-
     params = {
         'db': 'pubmed',
         'term': query,
@@ -22,22 +24,19 @@ def get_pubmed_results(query: str, retmax: int = 100000) -> Dict:
     }
 
     try:
-        response = requests.get(search_url, params=params)
-        response.raise_for_status()
-        data = response.json()
-
+        result = pubmed_esearch.esearch(params)
         return {
-            'count': int(data['esearchresult'].get('count', 0)),
-            'ids': data['esearchresult'].get('idlist', []),
+            'count': int(result['count']),
+            'ids': result.get('idlist', []),
             'query': query,
             'message': 'Success',
-            'webenv': data['esearchresult'].get('webenv', ''),
-            'querykey': data['esearchresult'].get('querykey', '')
+            'webenv': result.get('webenv', ''),
+            'querykey': result.get('querykey', '')
         }
 
-    except requests.exceptions.RequestException as e:
+    except pubmed_esearch.EsearchError as e:
         return {
-            'count': 0,
+            'count': None,
             'ids': [],
             'query': query,
             'message': f'Error: {str(e)}',
@@ -45,12 +44,11 @@ def get_pubmed_results(query: str, retmax: int = 100000) -> Dict:
             'querykey': ''
         }
 
-def fetch_all_records(pmids: List[str]) -> Tuple[List[Dict], List[Dict], List[str]]:
+def fetch_all_records(pmids: List[str]) -> Optional[Tuple[List[Dict], List[Dict], List[Dict]]]:
     """
     PMIDリストから全レコードを取得
     Returns: (all_records, records_with_abstract, records_without_abstract)
     """
-    base_url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
     all_records = []
     records_with_abstract = []
     records_without_abstract = []
@@ -67,37 +65,22 @@ def fetch_all_records(pmids: List[str]) -> Tuple[List[Dict], List[Dict], List[st
         }
 
         try:
-            response = requests.get(base_url, params=params)
-            response.raise_for_status()
-            medline_data = response.text
+            medline_data = pubmed_esearch.efetch(params)
+        except pubmed_esearch.EsearchError as e:
+            print(f"EFetch failed ({i + 1}-{i + len(batch_pmids)}): {e}", file=sys.stderr)
+            return None
 
-            # MEDLINEフォーマットを個別レコードに分割
-            entries = medline_data.split('\n\n')
-            for entry in entries:
-                if not entry.strip():
-                    continue
-
-                # PMIDと抄録の有無を確認
-                pmid = None
-                has_abstract = False
-                record_data = {'pmid': None, 'medline': entry}
-
-                for line in entry.split('\n'):
-                    if line.startswith('PMID-'):
-                        pmid = line.split('- ')[1].strip()
-                        record_data['pmid'] = pmid
-                    elif line.startswith('AB  -'):
-                        has_abstract = True
-
-                if pmid:
-                    all_records.append(record_data)
-                    if has_abstract:
-                        records_with_abstract.append(record_data)
-                    else:
-                        records_without_abstract.append(record_data)
-
-        except requests.exceptions.RequestException as e:
-            print(f"Error fetching batch {i//batch_size + 1}: {str(e)}")
+        # 空行の有無にかかわらず、行頭のPMIDでレコードを区切る
+        for entry in re.split(r'\n(?=PMID- )', medline_data):
+            if not entry.startswith('PMID- '):
+                continue
+            pmid = entry.split('\n', 1)[0][6:].strip()
+            record_data = {'pmid': pmid, 'medline': entry}
+            all_records.append(record_data)
+            if re.search(r'^AB  -', entry, re.MULTILINE):
+                records_with_abstract.append(record_data)
+            else:
+                records_without_abstract.append(record_data)
 
         # API制限を考慮して待機
         time.sleep(0.4)
@@ -255,11 +238,15 @@ def main():
     print(f"\n=== PubMed検索式の実行 ===")
     print(f"検索式ファイル: {args.formula_file}")
 
-    line_queries, final_query_structure = parse_search_formula_md(args.formula_file)
+    try:
+        line_queries, final_query_structure = parse_search_formula_md(args.formula_file)
+    except (OSError, UnicodeError) as e:
+        print(f"エラー: {e}", file=sys.stderr)
+        return 1
 
-    if not line_queries or not final_query_structure:
-        print(f"エラー: 検索式を解析できませんでした")
-        return
+    if not final_query_structure or not {'1', '2'}.issubset(line_queries):
+        print("エラー: 検索式を解析できませんでした", file=sys.stderr)
+        return 1
 
     final_query = build_final_query(final_query_structure, line_queries)
     print(f"\n最終検索式:")
@@ -269,40 +256,54 @@ def main():
     print("検索を実行中...")
     result = get_pubmed_results(final_query, retmax=10000)
 
-    if result['message'] != 'Success':
-        print(f"エラー: {result['message']}")
-        return
-
     total_count = result['count']
+    if total_count is None:
+        print(f"ESearch failed: {result['message']}", file=sys.stderr)
+        return 3
+
     pmids = result['ids']
 
     print(f"検索結果総数: {total_count:,}件")
     print(f"取得PMID数: {len(pmids):,}件")
 
+    if total_count == 0:
+        print("No results found.")
+        return 0
+    if total_count > 10000:
+        print("PubMedのE-utilitiesでは1回の検索で10,000件までしか取得できません。"
+              "出版年などで検索を分けてください。", file=sys.stderr)
+        return 1
+
     # 全レコードを取得（抄録の有無に関わらず）
     print("\n全レコードを取得中...")
-    all_records, records_with_abstract, records_without_abstract = fetch_all_records(pmids)
+    records = fetch_all_records(pmids)
+    if records is None:
+        return 3
+    all_records, records_with_abstract, records_without_abstract = records
+    fetched = len(all_records)
+    incomplete = fetched != total_count
 
     print(f"\n抄録あり: {len(records_with_abstract):,}件")
     print(f"抄録なし: {len(records_without_abstract):,}件")
     print(f"総レコード数: {len(all_records):,}件")
 
     # RISファイルにエクスポート
-    if all_records:
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    if incomplete:
+        print(f"件数不一致: ESearch {total_count}件 / EFetch {fetched}件", file=sys.stderr)
+        ris_filename = f'search_results_INCOMPLETE_{timestamp}.ris'
+    else:
         ris_filename = f'search_results_all_{timestamp}.ris'
 
-        print(f"\nRISファイルを作成中...")
-        export_to_ris(all_records, ris_filename, output_dir)
-
+    print("\nRISファイルを作成中...")
+    export_to_ris(all_records, ris_filename, output_dir)
+    if not incomplete:
         output_path = os.path.join(output_dir, ris_filename)
         print(f"[OK] 保存完了: {output_path}")
-        print(f"   レコード数: {len(all_records)}件")
-    else:
-        print("\n[WARNING] レコードが見つかりませんでした")
+        print(f"   レコード数: {fetched}件")
 
     # サマリーファイルの作成
-    summary_filename = f'search_summary_{datetime.now().strftime("%Y%m%d_%H%M%S")}.md'
+    summary_filename = f'search_summary_{timestamp}.md'
     summary_path = os.path.join(output_dir, summary_filename)
 
     with open(summary_path, 'w', encoding='utf-8') as f:
@@ -316,13 +317,20 @@ def main():
         f.write(f"**検索式:**\n```\n{final_query}\n```\n\n")
         f.write(f"**結果:**\n")
         f.write(f"- 総ヒット数: {total_count:,}件\n")
-        f.write(f"- 取得レコード数: {len(pmids):,}件\n")
-        f.write(f"- 抄録あり: {len(records_with_abstract):,}件 ({len(records_with_abstract)/len(all_records)*100:.1f}%)\n")
-        f.write(f"- 抄録なし: {len(records_without_abstract):,}件 ({len(records_without_abstract)/len(all_records)*100:.1f}%)\n\n")
+        if incomplete:
+            f.write("- 不完全（INCOMPLETE）: ESearchとEFetchの件数不一致\n")
+        f.write(f"- 取得レコード数: {fetched:,}件\n")
+        for label, group in (("抄録あり", records_with_abstract), ("抄録なし", records_without_abstract)):
+            percent = len(group) / fetched * 100 if fetched else 0
+            f.write(f"- {label}: {len(group):,}件 ({percent:.1f}%)\n")
+        f.write("\n")
         f.write(f"**出力ファイル:**\n")
         f.write(f"- RIS: `{ris_filename}` (全{len(all_records)}件)\n")
 
+    if incomplete:
+        return 4
     print(f"[OK] サマリー保存完了: {summary_path}")
+    return 0
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
