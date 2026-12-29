@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'utils'))
 import pubmed_esearch
 
 
-def get_pubmed_results(query: str, retmax: int = 100000) -> Dict:
+def get_pubmed_results(query: str, retmax: int = 9999) -> Dict:
     """
     PubMed E-utilities APIを使用して検索クエリの結果件数とPMIDを取得する
     """
@@ -30,6 +30,7 @@ def get_pubmed_results(query: str, retmax: int = 100000) -> Dict:
             'ids': result.get('idlist', []),
             'query': query,
             'message': 'Success',
+            'warninglist': result.get('warninglist') or {},
             'webenv': result.get('webenv', ''),
             'querykey': result.get('querykey', '')
         }
@@ -254,7 +255,7 @@ def main():
 
     # 検索実行
     print("検索を実行中...")
-    result = get_pubmed_results(final_query, retmax=10000)
+    result = get_pubmed_results(final_query, retmax=9999)
 
     total_count = result['count']
     if total_count is None:
@@ -267,10 +268,14 @@ def main():
     print(f"取得PMID数: {len(pmids):,}件")
 
     if total_count == 0:
+        if result['querykey'] == '-1':
+            messages = result['warninglist'].get('outputmessages') or []
+            print("検索式エラー:", *messages, file=sys.stderr)
+            return 1
         print("No results found.")
         return 0
-    if total_count > 10000:
-        print("PubMedのE-utilitiesでは1回の検索で10,000件までしか取得できません。"
+    if total_count > 9999:
+        print("PubMedのE-utilitiesでは1回の検索で9,999件までしか取得できません。"
               "出版年などで検索を分けてください。", file=sys.stderr)
         return 1
 
@@ -291,14 +296,16 @@ def main():
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
     if incomplete:
         print(f"件数不一致: ESearch {total_count}件 / EFetch {fetched}件", file=sys.stderr)
-        ris_filename = f'search_results_INCOMPLETE_{timestamp}.ris'
+        ris_filename = f'search_results_INCOMPLETE_{timestamp}.ris.partial'
     else:
         ris_filename = f'search_results_all_{timestamp}.ris'
 
     print("\nRISファイルを作成中...")
     export_to_ris(all_records, ris_filename, output_dir)
-    if not incomplete:
-        output_path = os.path.join(output_dir, ris_filename)
+    output_path = os.path.join(output_dir, ris_filename)
+    if incomplete:
+        print(f"保存先: {output_path}（取り込みの対象にならないよう .ris.partial としました）", file=sys.stderr)
+    else:
         print(f"[OK] 保存完了: {output_path}")
         print(f"   レコード数: {fetched}件")
 

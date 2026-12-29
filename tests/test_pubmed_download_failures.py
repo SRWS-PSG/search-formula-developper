@@ -34,7 +34,8 @@ def script(request):
 
 
 def run_main(script, tmp_path, monkeypatch, total, *, failures=0, fetched=None,
-             search_error=False, missing=None, invalid_formula=False):
+             search_error=False, missing=None, invalid_formula=False,
+             wrong_subquery=False, html=None):
     formula = tmp_path / "search_formula.md"
     formula.write_text("invalid" if invalid_formula else FORMULAS[script], encoding="utf-8")
     output = tmp_path / "results"
@@ -56,6 +57,9 @@ def run_main(script, tmp_path, monkeypatch, total, *, failures=0, fetched=None,
                 "count": str(total), "webenv": "history", "querykey": "1",
                 "idlist": [str(i + 1) for i in range(min(total, data["retmax"]))],
             }
+            if wrong_subquery:
+                result["querykey"] = "-1"
+                result["warninglist"] = {"outputmessages": ["Wrong subquery #42"]}
             if missing:
                 del result[missing]
             response.json.return_value = {"esearchresult": result}
@@ -71,6 +75,9 @@ def run_main(script, tmp_path, monkeypatch, total, *, failures=0, fetched=None,
             start = int(ids[0]) - 1
             end = start + len(ids)
         starts.append(start)
+        if start > 0 and html is not None:
+            response.text = html
+            return response
         if start > 0 and starts.count(start) <= failures:
             raise requests.Timeout(KEY)
         if fetched is not None:
@@ -97,10 +104,26 @@ def test_middle_batch_failure(script, tmp_path, monkeypatch, capsys):
     assert KEY not in out + err and "[REDACTED]" in err
 
 
-@pytest.mark.parametrize("total, failures", [(2, 0), (201, 1), (10000, 0)])
+@pytest.mark.parametrize("html", ["\n<!DOCTYPE HTML><html>Error</html>", " <HtMl>Error</HtMl>"])
+def test_middle_batch_html(script, tmp_path, monkeypatch, capsys, html):
+    size = 200 if script is download else 100
+    code, output, _, starts = run_main(script, tmp_path, monkeypatch, 3 * size, html=html)
+    assert code == 3
+    assert starts == [0] + [size] * 4
+    assert not list(output.glob("*"))
+    assert "HTML" in capsys.readouterr().err
+
+
+def test_efetch_accepts_xml():
+    xml = '<?xml version="1.0"?><PubmedArticleSet/>'
+    assert download.pubmed_esearch._parse_efetch(Mock(text=xml)) == xml
+
+
+@pytest.mark.parametrize("total, failures", [(2, 0), (201, 1), (9999, 0)])
 def test_success(script, tmp_path, monkeypatch, capsys, total, failures):
-    code, output, _, starts = run_main(script, tmp_path, monkeypatch, total, failures=failures)
+    code, output, searches, starts = run_main(script, tmp_path, monkeypatch, total, failures=failures)
     assert code == 0 and starts
+    assert searches[0]["retmax"] == (0 if script is download else 9999)
     if failures:
         assert starts[1] == starts[2]
     ris, = output.glob("*.ris")
@@ -125,12 +148,14 @@ def test_mismatch(script, tmp_path, monkeypatch, capsys, fetched):
     out, err = capsys.readouterr()
     assert f"件数不一致: ESearch 2件 / EFetch {fetched}件" in err
     assert "complete" not in out and "[OK]" not in out
-    ris, = output.glob("*.ris")
+    assert not list(output.glob("*.ris"))
+    ris, = output.glob("*.ris.partial")
+    assert str(ris) in err and "取り込みの対象にならないよう .ris.partial" in err
     assert ris.read_text(encoding="utf-8").count("TY  - JOUR") == fetched
     if script is download:
-        assert re.fullmatch(rf"\d{{8}}_{fetched}of2_pubmed_INCOMPLETE\.ris", ris.name)
+        assert re.fullmatch(rf"\d{{8}}_{fetched}of2_pubmed_INCOMPLETE\.ris\.partial", ris.name)
     else:
-        assert re.fullmatch(r"search_results_INCOMPLETE_\d{8}_\d{6}\.ris", ris.name)
+        assert re.fullmatch(r"search_results_INCOMPLETE_\d{8}_\d{6}\.ris\.partial", ris.name)
         summary, = output.glob("search_summary_*.md")
         text = summary.read_text(encoding="utf-8")
         assert "不完全" in text and f"取得レコード数: {fetched}件" in text
@@ -138,10 +163,18 @@ def test_mismatch(script, tmp_path, monkeypatch, capsys, fetched):
 
 
 def test_over_limit(script, tmp_path, monkeypatch, capsys):
-    code, output, _, starts = run_main(script, tmp_path, monkeypatch, 10001)
+    code, output, _, starts = run_main(script, tmp_path, monkeypatch, 10000)
     assert code == 1 and not starts and not list(output.glob("*"))
     err = capsys.readouterr().err
-    assert "10,000" in err and "出版年" in err and "E-utilities" in err
+    assert "9,999" in err and "出版年" in err and "E-utilities" in err
+
+
+def test_wrong_subquery(script, tmp_path, monkeypatch, capsys):
+    code, output, _, starts = run_main(script, tmp_path, monkeypatch, 0, wrong_subquery=True)
+    assert code == 1 and not starts and not list(output.glob("*"))
+    out, err = capsys.readouterr()
+    assert "Wrong subquery #42" in err
+    assert "No results found." not in out + err
 
 
 def test_no_results(script, tmp_path, monkeypatch, capsys):

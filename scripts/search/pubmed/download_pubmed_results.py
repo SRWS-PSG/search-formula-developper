@@ -40,6 +40,7 @@ def get_pubmed_results(query: str, retmax: int = 100000) -> Dict[str, Any]:
         return {
             'count': int(result['count']),
             'pmids': result.get('idlist', []),
+            'warninglist': result.get('warninglist') or {},
             'webenv': result.get('webenv', ''),
             'query_key': result.get('querykey', '')
         }
@@ -287,11 +288,15 @@ def main():
     print(f"Total results: {total_count:,}")
     
     if total_count == 0:
+        if result['query_key'] == '-1':
+            messages = result['warninglist'].get('outputmessages') or []
+            print("検索式エラー:", *messages, file=sys.stderr)
+            return 1
         print("No results found.")
         return 0
     
-    if total_count > 10000:
-        print("PubMedのE-utilitiesでは1回の検索で10,000件までしか取得できません。"
+    if total_count > 9999:
+        print("PubMedのE-utilitiesでは1回の検索で9,999件までしか取得できません。"
               "出版年などで検索を分けてください。", file=sys.stderr)
         return 1
 
@@ -319,7 +324,7 @@ def main():
     date_str = datetime.now().strftime('%Y%m%d')
     if fetched != total_count:
         print(f"件数不一致: ESearch {total_count}件 / EFetch {fetched}件", file=sys.stderr)
-        filename = f"{date_str}_{fetched}of{total_count}_{args.database_name}_INCOMPLETE.ris"
+        filename = f"{date_str}_{fetched}of{total_count}_{args.database_name}_INCOMPLETE.ris.partial"
     else:
         filename = f"{date_str}_{fetched}_{args.database_name}.ris"
     os.makedirs(args.output_dir, exist_ok=True)
@@ -330,6 +335,7 @@ def main():
         f.write(ris_data)
 
     if fetched != total_count:
+        print(f"保存先: {filepath}（取り込みの対象にならないよう .ris.partial としました）", file=sys.stderr)
         return 4
     
     print(f"\n{'='*60}")

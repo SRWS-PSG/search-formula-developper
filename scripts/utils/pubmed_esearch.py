@@ -66,6 +66,8 @@ def _parse_esearch(response):
 def _parse_efetch(response):
     body = response.text
     head = body.lstrip()[:2000]
+    if head.lower().startswith(('<!doctype html', '<html')):
+        raise ValueError("HTML page in EFetch response")
     # E-utilities error documents can follow an XML prolog or wrapper element
     if not head or '<ERROR>' in head or head.startswith('{"error"'):
         raise ValueError("empty EFetch response or API error document")
