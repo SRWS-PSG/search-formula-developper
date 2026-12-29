@@ -9,7 +9,8 @@ Usage:
     python scripts/search/pubmed/download_pubmed_results.py --formula-file projects/fd_review/search_formula.md --output-dir projects/fd_review/pubmed_results
 """
 
-import requests
+import sys
+from pathlib import Path
 import time
 import argparse
 import os
@@ -18,12 +19,14 @@ from datetime import datetime
 from typing import Dict, List, Tuple, Any
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'utils'))
+import pubmed_esearch
+
+
 def get_pubmed_results(query: str, retmax: int = 100000) -> Dict[str, Any]:
     """
     PubMed E-utilities APIを使用して検索クエリの結果件数とPMIDを取得する
     """
-    base_url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
-    
     params = {
         'db': 'pubmed',
         'term': query,
@@ -33,32 +36,23 @@ def get_pubmed_results(query: str, retmax: int = 100000) -> Dict[str, Any]:
     }
     
     try:
-        response = requests.get(base_url, params=params)
-        response.raise_for_status()
-        data = response.json()
-        
-        result = data.get('esearchresult', {})
-        count = int(result.get('count', 0))
-        pmids = result.get('idlist', [])
-        webenv = result.get('webenv', '')
-        query_key = result.get('querykey', '')
-        
+        result = pubmed_esearch.esearch(params)
         return {
-            'count': count,
-            'pmids': pmids,
-            'webenv': webenv,
-            'query_key': query_key
+            'count': int(result['count']),
+            'pmids': result.get('idlist', []),
+            'warninglist': result.get('warninglist') or {},
+            'webenv': result.get('webenv', ''),
+            'query_key': result.get('querykey', '')
         }
-    except requests.exceptions.RequestException as e:
-        print(f"Error: {str(e)}")
-        return {'count': 0, 'pmids': [], 'webenv': '', 'query_key': ''}
+    except pubmed_esearch.EsearchError as e:
+        print(f"ESearch failed: {e}", file=sys.stderr)
+        return {'count': None, 'pmids': [], 'webenv': '', 'query_key': ''}
 
 
-def fetch_pubmed_records(webenv: str, query_key: str, total: int, batch_size: int = 200) -> str:
+def fetch_pubmed_records(webenv: str, query_key: str, total: int, batch_size: int = 200) -> str | None:
     """
     WebEnvとQueryKeyを使って全レコードをMEDLINE形式で取得する
     """
-    base_url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
     all_records = []
     
     for start in range(0, total, batch_size):
@@ -75,12 +69,12 @@ def fetch_pubmed_records(webenv: str, query_key: str, total: int, batch_size: in
         }
         
         try:
-            response = requests.get(base_url, params=params)
-            response.raise_for_status()
-            all_records.append(response.text)
-        except requests.exceptions.RequestException as e:
-            print(f"Error fetching batch starting at {start}: {str(e)}")
-        
+            all_records.append(pubmed_esearch.efetch(params))
+        except pubmed_esearch.EsearchError as e:
+            end = min(start + batch_size, total)
+            print(f"EFetch failed ({start + 1}-{end}): {e}", file=sys.stderr)
+            return None
+
         # API制限を考慮して待機
         time.sleep(0.4)
     
@@ -265,18 +259,16 @@ def main():
     )
     args = parser.parse_args()
 
-    # 出力ディレクトリの確認・作成
-    if not os.path.exists(args.output_dir):
-        os.makedirs(args.output_dir)
-
     # 検索式の解析と構築
     print(f"\n{'='*60}")
     print("PubMed Search Results Download")
     print(f"{'='*60}")
     
     line_queries, final_query_structure = parse_search_formula_md(args.formula_file)
-    if not final_query_structure:
-        print(f"Error: 検索式ファイルから最終検索構造を特定できませんでした: {args.formula_file}")
+    if not final_query_structure or any(
+        n not in line_queries for n in re.findall(r'#(\d+)', final_query_structure)
+    ):
+        print(f"Error: 検索式ファイルから最終検索構造を特定できませんでした: {args.formula_file}", file=sys.stderr)
         return 1
         
     final_query = build_final_query(final_query_structure, line_queries)
@@ -290,21 +282,29 @@ def main():
     print("Executing search...")
     result = get_pubmed_results(final_query, retmax=0)
     total_count = result['count']
+    if total_count is None:
+        return 3
     
     print(f"Total results: {total_count:,}")
     
     if total_count == 0:
+        if result['query_key'] == '-1':
+            messages = result['warninglist'].get('outputmessages') or []
+            print("検索式エラー:", *messages, file=sys.stderr)
+            return 1
         print("No results found.")
         return 0
     
-    # WebEnvを使って再検索（全件取得用）
-    print("\nRetrieving all records with abstracts...")
-    result = get_pubmed_results(final_query, retmax=total_count)
-    
-    if not result['webenv']:
-        print("Error: Could not obtain WebEnv for batch download.")
+    if total_count > 9999:
+        print("PubMedのE-utilitiesでは1回の検索で9,999件までしか取得できません。"
+              "出版年などで検索を分けてください。", file=sys.stderr)
         return 1
-    
+
+    if not result['webenv'] or not result['query_key']:
+        print("ESearch: missing WebEnv or query_key for batch download.", file=sys.stderr)
+        return 3
+
+    print("\nRetrieving all records with abstracts...")
     # 全レコードを取得
     medline_data = fetch_pubmed_records(
         result['webenv'],
@@ -312,27 +312,40 @@ def main():
         total_count
     )
     
+    if medline_data is None:
+        return 3
+
+    fetched = len(re.findall(r'^PMID- ', medline_data, re.MULTILINE))
     # RIS形式に変換
     print("\nConverting to RIS format...")
-    ris_data = convert_medline_to_ris(medline_data)
+    ris_data = convert_medline_to_ris(medline_data) if fetched else ''
     
     # ファイル名を生成: 日付_件数_データベース.ris
     date_str = datetime.now().strftime('%Y%m%d')
-    filename = f"{date_str}_{total_count}_{args.database_name}.ris"
+    if fetched != total_count:
+        print(f"件数不一致: ESearch {total_count}件 / EFetch {fetched}件", file=sys.stderr)
+        filename = f"{date_str}_{fetched}of{total_count}_{args.database_name}_INCOMPLETE.ris.partial"
+    else:
+        filename = f"{date_str}_{fetched}_{args.database_name}.ris"
+    os.makedirs(args.output_dir, exist_ok=True)
     filepath = os.path.join(args.output_dir, filename)
     
     # ファイルに保存
     with open(filepath, 'w', encoding='utf-8') as f:
         f.write(ris_data)
+
+    if fetched != total_count:
+        print(f"保存先: {filepath}（取り込みの対象にならないよう .ris.partial としました）", file=sys.stderr)
+        return 4
     
     print(f"\n{'='*60}")
     print(f"✅ Download complete!")
     print(f"   File: {filepath}")
-    print(f"   Records: {total_count:,}")
+    print(f"   Records: {fetched:,}")
     print(f"{'='*60}")
     
     return 0
 
 
 if __name__ == "__main__":
-    exit(main())
+    sys.exit(main())
